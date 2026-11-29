@@ -1,500 +1,169 @@
-//! Compile + run a user program under the matching watcher and return snapshots.
-//!
-//! Java   : java --add-modules jdk.jdi Watcher X X.java   (stdout = JSON; the watcher compiles X itself)
-//! C++    : g++ -std=c++17 -g -O0 -include memtrack.h X.cpp -o X -> cpp-watcher ./X snapshots.json
-//! Python : python3 -m py_compile X.py -> python3 watcher.py X.py snapshots.json
-//!
-//! Watchers are built once into a cache directory (rebuilt only when their
-//! source changes). Every run uses its own temp directory that is removed
-//! when the run ends, and only one run may be active at a time.
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use serde_json;
 
-use serde::Serialize;
-use serde_json::Value;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::thread;
-use std::time::{Duration, Instant};
+static VISUAL_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
-const BUILD_TIMEOUT: Duration = Duration::from_secs(180);
-const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
-static RUN_LOCK: Mutex<()> = Mutex::new(());
-
-#[derive(Serialize)]
-pub struct RunResult {
-    pub success: bool,
-    pub compile_stdout: String,
-    pub compile_stderr: String,
-    pub run_stdout: String,
-    pub run_stderr: String,
-    pub snapshots: Value,
-    /// Short human-readable summary of what went wrong (empty on success).
-    pub message: String,
+fn run_cmd(program: &str, args: &[&str], cwd: &Path) -> Result<Output, String> {
+    let output = Command::new(program).args(args).current_dir(cwd).output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("{} failed:\n{}\n{}", program,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(output)
 }
 
-impl RunResult {
-    fn failed(message: impl Into<String>) -> Self {
-        RunResult {
-            success: false,
-            compile_stdout: String::new(),
-            compile_stderr: String::new(),
-            run_stdout: String::new(),
-            run_stderr: String::new(),
-            snapshots: Value::Array(Vec::new()),
-            message: message.into(),
+
+fn watcher_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("watchers")
+}
+
+
+fn temp_run_dir() -> Result<std::path::PathBuf, String> {
+    let id = VISUAL_RUN_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("notepad-visual-{}-{}", std::process::id(), id));
+    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(from).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else if src.extension().and_then(|e| e.to_str()) == Some("class") {
+            fs::copy(&src, &dst).map_err(|e| e.to_string())?;
         }
     }
+    Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Lang {
-    Java,
-    Cpp,
-    Python,
-}
-
-fn detect_language(path: &Path) -> Result<Lang, String> {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("java") => Ok(Lang::Java),
-        Some("cpp") | Some("cc") | Some("cxx") => Ok(Lang::Cpp),
-        Some("py") => Ok(Lang::Python),
-        _ => Err("Visual mode supports .java, .cpp and .py files.".to_string()),
+fn cpp_tracer_binary(_run_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let watchers = watcher_dir().join("cpp");
+    let source = watchers.join("tracer.cpp");
+    // Compiling tracer.cpp takes ~5 s: keep the binary and rebuild only when tracer.cpp is newer.
+    let binary = std::env::temp_dir().join("notepad-visual-cpp-tracer");
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(b), Some(s)) = (modified(&binary), modified(&source)) {
+        if b >= s { return Ok(binary); }
     }
-}
-
-// ───────────────────────── process helpers ─────────────────────────
-
-struct CmdOutput {
-    ok: bool,
-    timed_out: bool,
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-fn spawn_error(what: &str, e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        format!("Could not start `{what}`. Make sure it is installed and on your PATH.")
-    } else {
-        format!("Could not start `{what}`: {e}")
+    let output = Command::new("g++")
+        .args(["-std=c++17"])
+        .arg(&source)
+        .arg("-o").arg(&binary)
+        .arg("-llldb")
+        .output().map_err(|e| format!("Could not compile C++ Visual tracer: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("C++ Visual tracer compilation failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
     }
+    Ok(binary)
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&buf);
-    let handle = thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        while let Ok(n) = pipe.read(&mut chunk) {
-            if n == 0 {
-                break;
+
+#[tauri::command]
+pub async fn visual_trace(language: String, source_path: String, source_content: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || visual_trace_blocking(language, source_path, source_content))
+        .await
+        .map_err(|e| format!("Visual worker failed: {e}"))?
+}
+
+fn visual_trace_blocking(language: String, source_path: String, source_content: String) -> Result<String, String> {
+    let source_abs = fs::canonicalize(&source_path).map_err(|e| format!("Resolve source path: {e}"))?;
+    let source = source_abs.as_path();
+    let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let source_dir = source.parent().unwrap_or_else(|| Path::new("."));
+    let run_dir = temp_run_dir()?;
+    let cpp_preprocessed = if language == "cpp" && ["cpp", "cc", "cxx"].contains(&ext) {
+        {
+            let normal = source_dir.join(format!("{}.ii", source.file_stem().unwrap_or_default().to_string_lossy()));
+            if normal.exists() { Some(source_dir.join(format!("{}.visual-{}.ii", source.file_stem().unwrap_or_default().to_string_lossy(), run_dir.file_name().unwrap_or_default().to_string_lossy()))) } else { Some(normal) }
+        }
+    } else { None };
+
+    let result = (|| -> Result<String, String> {
+        let output_file = run_dir.join("out.json");
+        let output_abs = output_file.to_string_lossy().to_string();
+        let watchers = watcher_dir();
+
+        match language.as_str() {
+            "python" if ext == "py" => {
+                let staged_source = run_dir.join(source.file_name().ok_or("Source filename missing")?);
+                fs::copy(source, &staged_source).map_err(|e| format!("Copy Python source: {e}"))?;
+                let watcher = watchers.join("python/watcher.py").to_string_lossy().to_string();
+                run_cmd("python3", &[&watcher, staged_source.to_str().ok_or("Invalid staged Python path")?, &output_abs], &run_dir)?;
+                fs::read_to_string(output_file).map_err(|e| e.to_string())
             }
-            if let Ok(mut b) = sink.lock() {
-                b.extend_from_slice(&chunk[..n]);
+            "java" if ext == "java" => {
+                let java_dir = watchers.join("java");
+                let tracer_src = java_dir.join("Tracer.java");
+                let user_classes = run_dir.join("user-classes");
+                let tracer_classes = run_dir.join("tracer-classes");
+                fs::create_dir_all(&user_classes).map_err(|e| e.to_string())?;
+                fs::create_dir_all(&tracer_classes).map_err(|e| e.to_string())?;
+
+                // Compile the user's Java source in its original working directory.
+                run_cmd("javac", &["-g", "-d", source_dir.to_str().ok_or("Invalid source directory")?, source.to_str().ok_or("Invalid Java source path")?], source_dir)?;
+                // Compile the tracer separately into temp.
+                run_cmd("javac", &["--add-modules", "jdk.jdi", "-g", "-d", tracer_classes.to_str().ok_or("Invalid tracer class directory")?, tracer_src.to_str().ok_or("Invalid tracer path")?], &java_dir)?;
+
+                let package = source_content.lines().find_map(|line| {
+                    let t = line.trim();
+                    t.strip_prefix("package ").map(|p| p.trim_end_matches(';').trim().to_string())
+                });
+                let class_name = source_content.lines().find_map(|line| {
+                    let t = line.trim();
+                    if t.contains("public class ") || t.contains("public record ") || t.contains("public enum ") || t.contains("public interface ") {
+                        t.split_whitespace().collect::<Vec<_>>().windows(2)
+                            .find(|w| ["class", "record", "enum", "interface"].contains(&w[0]))
+                            .map(|w| w[1].trim_matches('{').to_string())
+                    } else { None }
+                }).unwrap_or_else(|| source.file_stem().unwrap_or_default().to_string_lossy().to_string());
+                let main_class = if let Some(pkg) = package.as_deref().filter(|p| !p.is_empty()) { format!("{}.{}", pkg, class_name) } else { class_name };
+                let package_dir = package.map(|p| source_dir.join(p.replace('.', &std::path::MAIN_SEPARATOR.to_string()))).unwrap_or_else(|| source_dir.to_path_buf());
+                let staged_package_dir = package_dir.strip_prefix(source_dir).unwrap_or(Path::new(""));
+                copy_dir_recursive(&package_dir, &user_classes.join(staged_package_dir))?;
+
+                let classpath = std::env::join_paths([user_classes.as_path(), tracer_classes.as_path()]).map_err(|e| e.to_string())?.to_string_lossy().to_string();
+                let output = run_cmd("java", &["--add-modules", "jdk.jdi", "-cp", &classpath, "Tracer", &main_class], &run_dir)?;
+                let ndjson = String::from_utf8_lossy(&output.stdout);
+                let snapshots: Vec<serde_json::Value> = ndjson.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect();
+                let json = serde_json::to_string(&snapshots).map_err(|e| e.to_string())?;
+                fs::write(&output_file, &json).map_err(|e| e.to_string())?;
+                fs::read_to_string(output_file).map_err(|e| e.to_string())
             }
-        }
-    });
-    (buf, handle)
-}
-
-fn take_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-    buf.lock()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default()
-}
-
-/// Run a command to completion with a real timeout. Output is captured
-/// incrementally so a killed process still returns whatever it printed.
-fn run_cmd(cmd: &mut Command, what: &str, timeout: Duration) -> Result<CmdOutput, String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| spawn_error(what, &e))?;
-
-    let (out_buf, out_thread) = drain(child.stdout.take().ok_or("stdout unavailable")?);
-    let (err_buf, err_thread) = drain(child.stderr.take().ok_or("stderr unavailable")?);
-
-    let start = Instant::now();
-    let (status, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (Some(status), false),
-            Ok(None) if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                break (child.wait().ok(), true);
+            "cpp" if ["cpp", "cc", "cxx"].contains(&ext) => {
+                let preprocessed = cpp_preprocessed.as_ref().ok_or("Preprocessed file path missing")?;
+                // Preprocess in the source's working directory. Only the .ii file is staged.
+                let payload = watchers.join("cpp/payload.hpp");
+                run_cmd("g++", &["-std=c++20", "-g", "-O0", "-fno-omit-frame-pointer", "-include", payload.to_str().ok_or("Invalid payload path")?, "-E", source.to_str().ok_or("Invalid C++ source path")?, "-o", preprocessed.to_str().ok_or("Invalid preprocessed path")?], source_dir)?;
+                let staged_ii = run_dir.join(preprocessed.file_name().ok_or("Preprocessed filename missing")?);
+                fs::copy(preprocessed, &staged_ii).map_err(|e| format!("Copy preprocessed C++: {e}"))?;
+                let injected = run_dir.join("injected.ii");
+                let inject = watchers.join("cpp/inject.py").to_string_lossy().to_string();
+                run_cmd("python3", &[&inject, staged_ii.to_str().ok_or("Invalid staged .ii path")?, "-o", injected.to_str().ok_or("Invalid injected path")?], &run_dir)?;
+                let program = run_dir.join("program");
+                run_cmd("g++", &["-std=c++20", "-g", "-O0", "-fno-omit-frame-pointer", "-rdynamic", "-x", "c++-cpp-output", injected.to_str().ok_or("Invalid injected source path")?, "-o", program.to_str().ok_or("Invalid binary path")?], &run_dir)?;
+                let tracer = cpp_tracer_binary(&run_dir)?;
+                run_cmd(tracer.to_str().ok_or("Invalid tracer binary path")?, &[program.to_str().ok_or("Invalid program path")?, &output_abs], &run_dir)?;
+                fs::read_to_string(output_file).map_err(|e| e.to_string())
             }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("Failed while waiting for `{what}`: {e}")),
+            _ => Err(format!("Unsupported language/extension: {} .{}", language, ext))
         }
-    };
-
-    // Grandchildren may keep a pipe open; never block on them for long.
-    let grace = Instant::now();
-    while !(out_thread.is_finished() && err_thread.is_finished())
-        && grace.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    Ok(CmdOutput {
-        ok: status.map(|s| s.success()).unwrap_or(false) && !timed_out,
-        timed_out,
-        code: status.and_then(|s| s.code()),
-        stdout: take_text(&out_buf),
-        stderr: take_text(&err_buf),
-    })
+    })();
+    let _ = fs::remove_dir_all(&run_dir);
+    if let Some(path) = cpp_preprocessed { let _ = fs::remove_file(path); }
+    result
 }
 
-// ───────────────────────── files and caching ─────────────────────────
 
-/// Per-run temp directory, removed on drop (success, failure or early return).
-struct RunDir(PathBuf);
-
-impl RunDir {
-    fn create() -> Result<Self, String> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("javalens-run-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Could not create temporary directory: {e}"))?;
-        Ok(RunDir(dir))
-    }
-}
-
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn cache_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("javalens-watcher-cache");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create watcher cache: {e}"))?;
-    Ok(dir)
-}
-
-/// True when `output` is missing or older than `source`.
-fn needs_build(output: &Path, source: &Path) -> bool {
-    match (
-        std::fs::metadata(output).and_then(|m| m.modified()),
-        std::fs::metadata(source).and_then(|m| m.modified()),
-    ) {
-        (Ok(o), Ok(s)) => s > o,
-        _ => true,
-    }
-}
-
-/// Find a bundled file (packaged resources first, then the dev tree).
-/// `roots` is ordered by priority; each candidate is tried under every root.
-fn find_resource(roots: &[PathBuf], candidates: &[&str]) -> Result<PathBuf, String> {
-    for root in roots {
-        for name in candidates {
-            let p = root.join(name);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-    }
-    Err(format!(
-        "{} was not found. Searched: {}",
-        candidates[0],
-        roots
-            .iter()
-            .map(|r| r.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
-}
-
-fn parse_snapshots_text(text: &str) -> Value {
-    // A single JSON document (file output) or the last JSON-array line (stdout).
-    if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
-        if v.is_array() {
-            return v;
-        }
-    }
-    text.lines()
-        .rev()
-        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v.is_array()))
-        .unwrap_or_else(|| Value::Array(Vec::new()))
-}
-
-/// Shared tail: turn watcher output into a RunResult, refusing empty snapshots.
-fn finish(
-    compile_stdout: String,
-    compile_stderr: String,
-    run: &CmdOutput,
-    snapshots: Value,
-) -> RunResult {
-    let count = snapshots.as_array().map(|a| a.len()).unwrap_or(0);
-    let (success, message) = if run.timed_out {
-        (false, format!("The program did not finish within {} seconds and was stopped.", RUN_TIMEOUT.as_secs()))
-    } else if count == 0 {
-        (false, "The program ran, but no snapshots were captured.".to_string())
-    } else if !run.ok {
-        (true, format!("The program exited with code {}; snapshots up to that point were kept.", run.code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())))
-    } else {
-        (true, String::new())
-    };
-    RunResult {
-        success,
-        compile_stdout,
-        compile_stderr,
-        run_stdout: run.stdout.clone(),
-        run_stderr: run.stderr.clone(),
-        snapshots: if success { snapshots } else { Value::Array(Vec::new()) },
-        message,
-    }
-}
-
-fn build_failure(compile_stdout: String, compile_stderr: String, message: &str) -> RunResult {
-    RunResult {
-        compile_stdout,
-        compile_stderr,
-        message: message.to_string(),
-        ..RunResult::failed("")
-    }
-}
-
-// ───────────────────────── entry point ─────────────────────────
-
-pub fn run(source_path: &str, resource_roots: Vec<PathBuf>) -> Result<RunResult, String> {
-    let source = PathBuf::from(source_path);
-    if !source.is_file() {
-        return Err(format!("Source file does not exist: {}", source.display()));
-    }
-    let lang = detect_language(&source)?;
-
-    // One run at a time: no duplicate compiles or watcher processes.
-    let _guard = match RUN_LOCK.try_lock() {
-        Ok(g) => g,
-        Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        Err(TryLockError::WouldBlock) => return Err("A run is already in progress.".to_string()),
-    };
-
-    let source = source
-        .canonicalize()
-        .map_err(|e| format!("Could not resolve source file: {e}"))?;
-    let source_dir = source
-        .parent()
-        .ok_or("Could not resolve the source directory")?
-        .to_path_buf();
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("Could not determine the file name")?
-        .to_string();
-
-    match lang {
-        Lang::Java => run_java(&source, &source_dir, &stem, &resource_roots),
-        Lang::Cpp => run_cpp(&source, &source_dir, &stem, &resource_roots),
-        Lang::Python => run_python(&source, &source_dir, &resource_roots),
-    }
-}
-
-// ───────────────────────── Java ─────────────────────────
-
-fn run_java(source: &Path, source_dir: &Path, stem: &str, roots: &[PathBuf]) -> Result<RunResult, String> {
-    let watcher_src = find_resource(roots, &["java/Watcher.java", "Watcher.java"])?;
-
-    // javac --add-modules jdk.jdi -g Watcher.java   (cached)
-    let classes = cache_dir()?.join("java");
-    std::fs::create_dir_all(&classes).map_err(|e| format!("Could not create Watcher build directory: {e}"))?;
-    if needs_build(&classes.join("Watcher.class"), &watcher_src) {
-        let build = run_cmd(
-            Command::new("javac")
-                .args(["--add-modules", "jdk.jdi", "-g", "-d"])
-                .arg(&classes)
-                .arg(&watcher_src),
-            "javac",
-            BUILD_TIMEOUT,
-        )?;
-        if !build.ok {
-            return Ok(build_failure(
-                String::new(),
-                format!("Watcher compilation failed:\n{}\n{}", build.stdout, build.stderr),
-                "Could not build the Java watcher.",
-            ));
-        }
-    }
-
-    // java --add-modules jdk.jdi Watcher X X.java   (stdout = snapshots JSON)
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let class_path = format!("{}{}{}", classes.display(), sep, source_dir.display());
-    // The watcher creates a temp dir for its generated copy of the program;
-    // point java.io.tmpdir at our per-run directory so it is always cleaned up.
-    let run_dir = RunDir::create()?;
-    let run = run_cmd(
-        Command::new("java")
-            .arg(format!("-Djava.io.tmpdir={}", run_dir.0.display()))
-            .args(["--add-modules", "jdk.jdi", "-cp"])
-            .arg(class_path)
-            .arg("Watcher")
-            .arg(stem)
-            .arg(source)
-            .current_dir(source_dir),
-        "java",
-        RUN_TIMEOUT,
-    )?;
-    let snapshots = parse_snapshots_text(&run.stdout);
-    // The watcher compiles a generated copy of the program (it injects point())
-    // and reports javac diagnostics on stderr; surface those as compile errors.
-    let no_snapshots = snapshots.as_array().map(|a| a.is_empty()).unwrap_or(true);
-    if !run.ok && no_snapshots && run.stderr.contains("compilation failed") {
-        return Ok(build_failure(String::new(), run.stderr, "Compilation failed."));
-    }
-    Ok(finish(String::new(), String::new(), &run, snapshots))
-}
-
-// ───────────────────────── C++ ─────────────────────────
-
-fn run_cpp(source: &Path, source_dir: &Path, stem: &str, roots: &[PathBuf]) -> Result<RunResult, String> {
-    let watcher_src = find_resource(roots, &["cpp/watcher.cpp", "watcher.cpp"])?;
-    let memtrack = find_resource(roots, &["cpp/memtrack.h", "memtrack.h"])?;
-    let memtrack_dir = memtrack.parent().unwrap_or(Path::new(".")).to_path_buf();
-
-    // clang++ -std=c++17 -g watcher.cpp -o cpp-watcher -llldb   (cached)
-    let watcher_bin = cache_dir()?.join(format!("cpp-watcher{}", std::env::consts::EXE_SUFFIX));
-    if needs_build(&watcher_bin, &watcher_src) {
-        let build = run_cmd(
-            Command::new("clang++")
-                .args(["-std=c++17", "-g"])
-                .arg(&watcher_src)
-                .arg("-o")
-                .arg(&watcher_bin)
-                .arg("-llldb"),
-            "clang++",
-            BUILD_TIMEOUT,
-        )?;
-        if !build.ok {
-            return Ok(build_failure(
-                String::new(),
-                format!(
-                    "C++ watcher build failed (needs clang++ and the LLDB development library):\n{}\n{}",
-                    build.stdout, build.stderr
-                ),
-                "Could not build the C++ watcher.",
-            ));
-        }
-    }
-
-    let run_dir = RunDir::create()?;
-    let exe = run_dir.0.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
-    let snap_file = run_dir.0.join("snapshots.json");
-
-    // g++ -std=c++17 -g -O0 -include memtrack.h X.cpp -o X
-    let compile = run_cmd(
-        Command::new("g++")
-            .args(["-std=c++17", "-g", "-O0", "-include"])
-            .arg(&memtrack)
-            .arg("-I")
-            .arg(&memtrack_dir) // lets `#include "memtrack.h"` resolve too
-            .arg(source)
-            .arg("-o")
-            .arg(&exe)
-            .current_dir(source_dir),
-        "g++",
-        BUILD_TIMEOUT,
-    )?;
-    if !compile.ok {
-        return Ok(build_failure(compile.stdout, compile.stderr, "Compilation failed."));
-    }
-
-    // ./cpp-watcher ./X snapshots.json
-    let run = run_cmd(
-        Command::new(&watcher_bin).arg(&exe).arg(&snap_file).current_dir(source_dir),
-        "cpp-watcher",
-        RUN_TIMEOUT,
-    )?;
-    let snapshots = std::fs::read_to_string(&snap_file)
-        .map(|t| parse_snapshots_text(&t))
-        .unwrap_or_else(|_| Value::Array(Vec::new()));
-    Ok(finish(compile.stdout, compile.stderr, &run, snapshots))
-}
-
-// ───────────────────────── Python ─────────────────────────
-
-fn find_python() -> Result<&'static str, String> {
-    for exe in ["python3", "python"] {
-        if let Ok(out) = Command::new(exe).arg("--version").output() {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if out.status.success() && text.trim_start().starts_with("Python 3") {
-                return Ok(exe);
-            }
-        }
-    }
-    Err("Could not find Python 3. Install it and make sure `python3` is on your PATH.".to_string())
-}
-
-fn run_python(source: &Path, source_dir: &Path, roots: &[PathBuf]) -> Result<RunResult, String> {
-    let watcher_src = find_resource(roots, &["python/watcher.py", "watcher.py"])?;
-    let python = find_python()?;
-    let cache = cache_dir()?;
-
-    // python3 -m py_compile watcher.py   (cached; bytecode goes to the cache,
-    // never into the possibly read-only app bundle)
-    let stamp = cache.join("watcher.py.ok");
-    if needs_build(&stamp, &watcher_src) {
-        let check = run_cmd(
-            Command::new(python)
-                .args(["-m", "py_compile"])
-                .arg(&watcher_src)
-                .env("PYTHONPYCACHEPREFIX", cache.join("pycache")),
-            python,
-            BUILD_TIMEOUT,
-        )?;
-        if !check.ok {
-            return Ok(build_failure(
-                String::new(),
-                format!("Python watcher check failed:\n{}\n{}", check.stdout, check.stderr),
-                "Could not compile the Python watcher.",
-            ));
-        }
-        let _ = std::fs::write(&stamp, b"ok");
-    }
-
-    let run_dir = RunDir::create()?;
-    let snap_file = run_dir.0.join("snapshots.json");
-
-    // Syntax-check the user's file so errors are reported as compile errors.
-    let compile = run_cmd(
-        Command::new(python)
-            .args(["-m", "py_compile"])
-            .arg(source)
-            .env("PYTHONPYCACHEPREFIX", run_dir.0.join("pycache"))
-            .current_dir(source_dir),
-        python,
-        BUILD_TIMEOUT,
-    )?;
-    if !compile.ok {
-        return Ok(build_failure(compile.stdout, compile.stderr, "Compilation failed."));
-    }
-
-    // python3 watcher.py X.py snapshots.json
-    let run = run_cmd(
-        Command::new(python)
-            .arg(&watcher_src)
-            .arg(source)
-            .arg(&snap_file)
-            .env("PYTHONPYCACHEPREFIX", run_dir.0.join("pycache"))
-            .env("PYTHONPATH", source_dir) // sibling imports keep working
-            .env("PYTHONUNBUFFERED", "1")
-            .current_dir(source_dir),
-        python,
-        RUN_TIMEOUT,
-    )?;
-    let snapshots = std::fs::read_to_string(&snap_file)
-        .map(|t| parse_snapshots_text(&t))
-        .unwrap_or_else(|_| Value::Array(Vec::new()));
-    Ok(finish(compile.stdout, compile.stderr, &run, snapshots))
-}
