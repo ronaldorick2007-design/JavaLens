@@ -32,6 +32,17 @@ fn write_file(path: String, content: String) -> Result<(), String> {
     fs::write(path, content).map_err(|e| e.to_string())
 }
 
+// Default place for new files: <home>/Desktop, or the home folder if there is no Desktop.
+#[tauri::command]
+fn desktop_dir() -> String {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let desktop = Path::new(&home).join("Desktop");
+    let dir = if desktop.is_dir() { desktop } else { Path::new(&home).to_path_buf() };
+    dir.to_string_lossy().to_string()
+}
+
 fn read_directory(path: &Path) -> Result<Vec<FileEntry>, String> {
     let entries = fs::read_dir(path).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
@@ -228,6 +239,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_file,
             write_file,
+            desktop_dir,
             visual::visual_trace,
             read_folder,
             terminal_start,
