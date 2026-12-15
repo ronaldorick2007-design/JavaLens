@@ -19,6 +19,12 @@ const BORDER_RADIUS = "1px";
 const BUTTON_SHADOW = "3px 3px #000";
 const BUTTON_SCALE = 0.96;
 
+// One UI font for the whole viewer (scopes, heap, graph, controls) = the OS system font.
+const UI_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+
+// Internal scrolling: thin red scrollbar, only this box scrolls (not the whole pane).
+const SCROLL = "min-h-0 flex-1 overflow-auto [scrollbar-width:thin] [scrollbar-color:var(--accent)_transparent]";
+
 // Full class names must be literal strings so Tailwind can see them.
 // Scale is overridden through --tw-scale-x/y, which works in Tailwind v3 and v4
 // (v3 builds `transform` from them, v4 builds `scale` from them).
@@ -148,7 +154,7 @@ function Scalar({ value, type }) {
   if (value === null || value === undefined) text = "null";
   else if (type === "char" && typeof value === "string") text = `'${value}'`;
   else text = String(value);
-  return <span className="break-all font-mono">{text}</span>;
+  return <span className="break-all ">{text}</span>;
 }
 
 // Array → grid of boxes. Elements may be scalars, nested arrays, or full entries.
@@ -160,7 +166,7 @@ function ArrayRow({ items, type, dark, depth, path = "", collapsedOverrides, set
     <div className="flex flex-wrap items-start gap-1.5">
       {items.map((el, i) => (
         <div key={i} className={`min-w-[76px] max-w-full border px-2 py-1.5 text-center [overflow-wrap:anywhere] ${cell} ${inheritedColor ? "[&_*]:!text-white" : ""}`}>
-          <div className={`mb-0.5 font-mono text-[10px] tracking-wide ${muted}`}>[{i}]</div>
+          <div className={`mb-0.5  text-[10px] tracking-wide ${muted}`}>[{i}]</div>
           {isObj(el) ? (
             <div className="text-left"><Entry e={el} dark={dark} depth={depth + 1} path={`${path}[${i}]`} collapsedOverrides={collapsedOverrides} setCollapsedOverrides={setCollapsedOverrides} defaultCollapsed={defaultCollapsed} inheritedColor={inheritedColor} /></div>
           ) : Array.isArray(el) ? (
@@ -195,10 +201,10 @@ function Entry({ e, dark, depth = 0, full = false, path = "", defaultCollapsed =
     <div className={`min-w-0 max-w-full border p-2.5 ${full ? "w-full" : "w-fit"} ${depth % 2 ? odd : even} ${tint}`}>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <div className="flex flex-wrap items-baseline gap-x-2">
-          <span className="break-words font-bold">{e.n}</span>
-          <span className={`font-mono text-xs tracking-tight opacity-80 ${muted}`}>{e.t}</span>
+          <span className="break-words ">{e.n}</span>
+          <span className={` text-xs tracking-tight opacity-80 ${muted}`}>{e.t}</span>
         </div>
-        {collapsible && <button type="button" onClick={toggle} className={`min-w-[28px] border px-2 py-0.5 text-xs font-bold leading-5 ${dark ? "border-white" : "border-black"}`}>{isCollapsed ? "+" : "−"}</button>}
+        {collapsible && <button type="button" onClick={toggle} className={`min-w-[28px] border px-2 py-0.5 text-xs  leading-5 ${dark ? "border-white" : "border-black"}`}>{isCollapsed ? "+" : "−"}</button>}
       </div>
       {!isCollapsed && <div className="mt-1.5 min-w-0">
         {hasAttrs ? (
@@ -435,7 +441,7 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
       ...visible.nodes.map((n) => ({
         data: {
           id: n.id, label: shortLabel(n.id), type: n.type,
-          // block width from the text (monospace 11px ≈ 7px per char + 10px padding each side)
+          // block width from the text (system font 11.5px, ≤7px per char + 10px padding each side)
           w: Math.max(64, Math.ceil(shortLabel(n.id).length * 7) + 20),
           // `fill` only exists when the JSON gives a colour; otherwise the node stays plain
           ...(n.color ? { fill: GRAPH_PALETTE[String(n.color).toLowerCase()] || n.color } : {}),
@@ -466,7 +472,7 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
         { selector: "node", style: {
             label: "data(label)", shape: "rectangle", width: "data(w)", height: 38,
             "background-color": c.bg, "border-color": c.border, "border-width": 1.5,
-            color: c.text, "font-size": 11.5, "font-weight": 700, "font-family": "ui-monospace, monospace",
+            color: c.text, "font-size": 11.5, "font-weight": 400, "font-family": UI_FONT,
             "text-valign": "center", "text-halign": "center", "text-wrap": "none" } },
         // only present when the JSON supplies a colour
         { selector: "node[fill]", style: { "background-color": "data(fill)", color: "#ffffff" } },
@@ -551,7 +557,7 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
   return (
     <div className="min-w-0">
       <div className="mb-3 grid grid-cols-[repeat(auto-fit,minmax(140px,1fr))] items-end gap-2">
-        <label className="grid gap-1.5 text-xs font-bold">
+        <label className="grid gap-1.5 text-xs ">
           <select value={view} onChange={(e) => setView(e.target.value)} className={field} style={{ colorScheme: dark ? "dark" : "light" }}>
             <option value="all">All objects ({graph.nodes.length})</option>
             {types.map((t) => (
@@ -562,7 +568,7 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
         </label>
         {view === "focus" && (
           <>
-            <div className="grid gap-1.5 text-xs font-bold">
+            <div className="grid gap-1.5 text-xs ">
               <span>Neighbour direction</span>
               <div className={`flex w-full overflow-hidden border ${inner}`}>
                 <button
@@ -583,7 +589,7 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
                 </button>
               </div>
             </div>
-            <div className="relative grid min-w-0 gap-1.5 text-xs font-bold" ref={focusMenuRef}>
+            <div className="relative grid min-w-0 gap-1.5 text-xs " ref={focusMenuRef}>
               <span>Focus object</span>
               <button
                 type="button"
@@ -614,7 +620,7 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
                 </div>
               )}
             </div>
-            <label className="grid gap-1.5 text-xs font-bold">
+            <label className="grid gap-1.5 text-xs ">
               <span>Neighbour level</span>
               <select value={depth} onChange={(e) => setDepth(e.target.value)} className={field} style={{ colorScheme: dark ? "dark" : "light" }}>
                 <option value="1">1</option>
@@ -628,11 +634,11 @@ function VisualGraph({ nodes, heaps, dark, selectedObject, onSelectedObjectChang
 
       {/* Cytoscape owns the host div's DOM, so React renders NO children inside it. */}
       <div className="relative w-full">
-        <div ref={hostRef} className={`h-[420px] min-h-[260px] w-full overflow-hidden border ${dark ? "border-white" : "border-black"} ${surface}`}
+        <div ref={hostRef} className={`h-[max(360px,55vh)] w-full overflow-hidden border ${dark ? "border-white" : "border-black"} ${surface}`}
           style={{ backgroundImage: `radial-gradient(${dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.10)"} 1px, transparent 1px)`, backgroundSize: "18px 18px" }} />
         {hover && (
           <div
-            className={`pointer-events-none absolute z-20 max-w-64 break-all border px-2.5 py-1.5 font-mono text-xs ${inner}`}
+            className={`pointer-events-none absolute z-20 max-w-64 break-all border px-2.5 py-1.5  text-xs ${inner}`}
             style={{ left: `clamp(4px, ${hover.x}px, calc(100% - 260px))`, top: `clamp(4px, ${hover.y}px, calc(100% - 42px))` }}
           >
             {hover.text}
@@ -716,13 +722,15 @@ export default function JavaVisual({ setLine, snapshots: snapshotsProp }) {
     { id: "scopes", label: "Scopes", count: snap.s.length },
     { id: "heap", label: "Heap", count: snap.h.length },
   ];
-  const btn = `border px-2.5 py-1 text-xs font-bold ${interactiveHover} disabled:opacity-40`;
+  const btn = `border px-2.5 py-1 text-xs  ${interactiveHover} disabled:opacity-40`;
 
   return (
     <div
-      className={`min-w-0 border p-5 ${panel} ${GLOBAL_OVERRIDES}`}
-      style={{ fontSize: `${size}px`, "--accent": ACCENT, "--tv-radius": BORDER_RADIUS, "--tv-shadow": dark ? "3px 3px #fff" : BUTTON_SHADOW, "--tv-scale": BUTTON_SCALE }}
+      className={`flex h-full min-h-0 min-w-0 flex-col overflow-hidden border p-4 ${panel} ${GLOBAL_OVERRIDES}`}
+      style={{ fontFamily: UI_FONT, fontSize: `${size}px`, "--accent": ACCENT, "--tv-radius": BORDER_RADIUS, "--tv-shadow": dark ? "3px 3px #fff" : BUTTON_SHADOW, "--tv-scale": BUTTON_SCALE }}
     >
+      {/* Header (controls, line, tabs): fixed on top; only the panels below scroll */}
+      <div className="max-h-[45%] shrink-0 overflow-y-auto [scrollbar-width:thin]">
       {/* Playback controls */}
       <div className={`mb-3 flex flex-wrap items-center justify-center gap-1.5 border p-2 ${inner}`}>
         <button
@@ -735,7 +743,7 @@ export default function JavaVisual({ setLine, snapshots: snapshotsProp }) {
         <button onClick={() => setStep((c) => Math.max(0, c - 1))} disabled={step === 0} className={`${btn} ${inner}`}>← Prev</button>
         <button onClick={() => setStep((c) => Math.min(snapshots.length - 1, c + 1))} disabled={step >= snapshots.length - 1} className={`${btn} ${inner}`}>Next →</button>
         <button onClick={() => { setPlaying(false); setStep(0); }} className={`${btn} ${inner}`}>Stop / Reset</button>
-        <div className={`border px-2 py-1 text-xs font-bold tabular-nums ${surface}`}>{step + 1} / {snapshots.length}</div>
+        <div className={`border px-2 py-1 text-xs  tabular-nums ${surface}`}>{step + 1} / {snapshots.length}</div>
         <div className="flex w-full items-center gap-2">
           <label htmlFor="trace-viewer-step" className={`whitespace-nowrap text-xs ${muted}`}>Snapshot</label>
           <input
@@ -753,13 +761,13 @@ export default function JavaVisual({ setLine, snapshots: snapshotsProp }) {
             className="h-4 w-full accent-red-500"
           />
         </div>
-        <label className={`flex items-center gap-2 text-xs font-semibold ${muted}`}>
+        <label className={`flex items-center gap-2 text-xs  ${muted}`}>
           Scopes collapse
           <select value={scopeCollapse} onChange={e => { setScopeCollapse(e.target.value); setCollapsedOverrides({}); }} className={`border px-1.5 py-0.5 text-xs ${inner}`}>
             <option value="no">No</option><option value="all">All</option>
           </select>
         </label>
-        <label className={`flex items-center gap-2 text-xs font-semibold ${muted}`}>
+        <label className={`flex items-center gap-2 text-xs  ${muted}`}>
           Heap collapse
           <select value={heapCollapse} onChange={e => { setHeapCollapse(e.target.value); setCollapsedOverrides({}); }} className={`border px-1.5 py-0.5 text-xs ${inner}`}>
             <option value="no">No</option>
@@ -771,8 +779,8 @@ export default function JavaVisual({ setLine, snapshots: snapshotsProp }) {
 
       {/* Current line */}
       <div className={`mb-3 flex items-center justify-between border px-3 py-1.5 ${currentLine}`}>
-        <span className="text-xs font-bold uppercase tracking-widest opacity-80">Current Line</span>
-        <span className="font-mono text-sm font-bold tabular-nums">{snap.l}</span>
+        <span className="text-xs opacity-80">Current Line</span>
+        <span className=" text-sm  tabular-nums">{snap.l}</span>
       </div>
 
       {/* Switchable views */}
@@ -786,33 +794,35 @@ export default function JavaVisual({ setLine, snapshots: snapshotsProp }) {
             aria-selected={activeTab === tab.id}
             aria-controls={`trace-panel-${tab.id}`}
             onClick={() => setActiveTab(tab.id)}
-            className={`min-w-0 border px-2 py-1.5 text-xs font-bold ${interactiveHover} ${activeTab === tab.id ? "border-red-500 bg-red-500 text-white" : inner}`}
+            className={`min-w-0 border px-2 py-1.5 text-xs  ${interactiveHover} ${activeTab === tab.id ? "border-red-500 bg-red-500 text-white" : inner}`}
           >
             <span>{tab.label}</span>
-            <span className={`ml-2 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${activeTab === tab.id ? "bg-white/25 text-white" : dark ? "bg-zinc-800 text-gray-300" : "bg-gray-100 text-gray-600"}`}>{tab.count}</span>
+            <span className={`ml-2 rounded-full px-1.5 py-0.5 text-[10px]  ${activeTab === tab.id ? "bg-white/25 text-white" : dark ? "bg-zinc-800 text-gray-300" : "bg-gray-100 text-gray-600"}`}>{tab.count}</span>
           </button>
         ))}
       </div>
 
-      <section hidden={activeTab !== "visual"} role="tabpanel" id="trace-panel-visual" aria-labelledby="trace-tab-visual" className={`border p-4 ${panel}`}>
+      </div>
+
+      <section hidden={activeTab !== "visual"} role="tabpanel" id="trace-panel-visual" aria-labelledby="trace-tab-visual" className={`min-h-0 flex-1 overflow-auto border p-4 [scrollbar-width:thin] [scrollbar-color:var(--accent)_transparent] ${panel}`}>
         <VisualGraph nodes={snap.h} heaps={snap.h} dark={dark} selectedObject={selectedObject} onSelectedObjectChange={setSelectedObject} view={graphView} setView={setGraphView} depth={graphDepth} setDepth={setGraphDepth} direction={graphDirection} setDirection={setGraphDirection} />
       </section>
 
       {activeTab === "scopes" && (
-        <section role="tabpanel" id="trace-panel-scopes" aria-labelledby="trace-tab-scopes" className={`border p-4 ${panel}`}>
-          <div className="mb-3 flex items-center gap-2 font-bold"><span className="inline-block h-4 w-1 bg-red-500" />Scopes</div>
+        <section role="tabpanel" id="trace-panel-scopes" aria-labelledby="trace-tab-scopes" className={`flex min-h-0 flex-1 flex-col overflow-hidden border p-4 ${panel}`}>
+          <div className="mb-3 flex shrink-0 items-center gap-2"><span className="inline-block h-4 w-1 bg-red-500" />Scopes</div>
           {snap.s.length === 0 ? (
             <div className={`border border-dashed px-3 py-6 text-center text-sm ${inner} ${muted}`}>No active frames</div>
           ) : (
-            <div className="flex w-full min-w-0 flex-col gap-3">
+            <div className={`${SCROLL} flex w-full min-w-0 flex-col gap-3 pr-1`}>
               {snap.s.map(([name, vars], index) => {
                 const key = `scope:${name}`;
                 const collapsed = Object.prototype.hasOwnProperty.call(collapsedOverrides, key) ? collapsedOverrides[key] : scopeCollapse === "all";
                 return (
                   <div key={name} className={`min-w-0 border p-3 ${index === 0 ? currentLine : surface}`}>
                     <div className="mb-2 flex items-center justify-between gap-2">
-                      <span className="break-words font-mono font-bold">{name}</span>
-                      <button type="button" onClick={() => setCollapsedOverrides(old => ({ ...old, [key]: !collapsed }))} className="min-w-[28px] border px-2 py-0.5 text-xs font-bold leading-5">{collapsed ? "+" : "−"}</button>
+                      <span className="break-words  ">{name}</span>
+                      <button type="button" onClick={() => setCollapsedOverrides(old => ({ ...old, [key]: !collapsed }))} className="min-w-[28px] border px-2 py-0.5 text-xs  leading-5">{collapsed ? "+" : "−"}</button>
                     </div>
                     {!collapsed && (!Array.isArray(vars) || vars.length === 0) ? (
                       <div className={`text-sm ${muted}`}>No variables</div>
@@ -832,12 +842,12 @@ export default function JavaVisual({ setLine, snapshots: snapshotsProp }) {
       )}
 
       {activeTab === "heap" && (
-        <section role="tabpanel" id="trace-panel-heap" aria-labelledby="trace-tab-heap" className={`border p-4 ${panel}`}>
-          <div className="mb-3 flex items-center gap-2 font-bold"><span className="inline-block h-4 w-1 bg-red-500" />Heap</div>
+        <section role="tabpanel" id="trace-panel-heap" aria-labelledby="trace-tab-heap" className={`flex min-h-0 flex-1 flex-col overflow-hidden border p-4 ${panel}`}>
+          <div className="mb-3 flex shrink-0 items-center gap-2"><span className="inline-block h-4 w-1 bg-red-500" />Heap</div>
           {snap.h.length === 0 ? (
             <div className={`border border-dashed px-3 py-6 text-center text-sm ${inner} ${muted}`}>No live objects</div>
           ) : (
-            <div className="grid w-full min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,300px),1fr))] items-start gap-3">
+            <div className={`${SCROLL} grid w-full min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,300px),1fr))] content-start items-start gap-3 pr-1`}>
               {snap.h.map((h, i) => (
                 <Entry key={i} e={h} dark={dark} depth={1} full path={`heap:${h.n}`} forceCollapsed={heapCollapse === "all" || (heapCollapse.startsWith("type:") && (h.t || String(h.n).split("@")[0]) !== heapCollapse.slice(5))} forceExpanded={heapCollapse === "no" || (heapCollapse.startsWith("type:") && (h.t || String(h.n).split("@")[0]) === heapCollapse.slice(5))} collapsedOverrides={collapsedOverrides} setCollapsedOverrides={setCollapsedOverrides} />
               ))}
