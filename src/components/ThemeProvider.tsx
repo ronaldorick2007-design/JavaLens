@@ -3,11 +3,23 @@ import {
   useContext,
   useEffect,
   useState,
+  type ReactNode,
 } from "react";
 
-const ThemeContext = createContext();
+interface ThemeContextValue {
+  theme: string;
+  setTheme: (theme: string) => void;
+  appTheme: {
+    dark: boolean;
+    base: string;
+    hover: string;
+    transition: string;
+  };
+}
 
-export function ThemeProvider({ children }) {
+const ThemeContext = createContext<ThemeContextValue>({} as ThemeContextValue);
+
+export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setTheme] = useState(
     localStorage.getItem("theme") || "light"
   );
@@ -52,6 +64,7 @@ export function ThemeProvider({ children }) {
 }
 
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useTheme() {
   return useContext(ThemeContext);
 }
