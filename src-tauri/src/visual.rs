@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json;
+use tauri::Manager;
 
 static VISUAL_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -17,8 +18,25 @@ fn run_cmd(program: &str, args: &[&str], cwd: &Path) -> Result<Output, String> {
 }
 
 
-fn watcher_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("watchers")
+// Installed app: watchers are bundled as Tauri resources (see tauri.conf.json -> bundle.resources).
+// `cargo tauri dev`: fall back to the source folder. Never rely on CARGO_MANIFEST_DIR alone:
+// in a CI-built installer it points to the build machine, which does not exist on the user's PC.
+fn watcher_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    if let Ok(resources) = app.path().resource_dir() {
+        let bundled = resources.join("watchers");
+        if bundled.is_dir() {
+            // Windows: drop the \\?\ prefix, java/python/g++ do not like it.
+            let text = bundled.to_string_lossy().to_string();
+            return Ok(std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)));
+        }
+    }
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("watchers");
+    if dev.is_dir() { return Ok(dev); }
+    Err("JavaLens watcher files not found (bundle resources missing).".to_string())
+}
+
+fn python_program() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
 }
 
 
@@ -45,8 +63,8 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cpp_tracer_binary(_run_dir: &Path) -> Result<std::path::PathBuf, String> {
-    let watchers = watcher_dir().join("cpp");
+fn cpp_tracer_binary(watchers_root: &Path) -> Result<std::path::PathBuf, String> {
+    let watchers = watchers_root.join("cpp");
     let source = watchers.join("tracer.cpp");
     // Compiling tracer.cpp takes ~5 s: keep the binary and rebuild only when tracer.cpp is newer.
     let binary = std::env::temp_dir().join("notepad-visual-cpp-tracer");
@@ -69,13 +87,14 @@ fn cpp_tracer_binary(_run_dir: &Path) -> Result<std::path::PathBuf, String> {
 
 
 #[tauri::command]
-pub async fn visual_trace(language: String, source_path: String, source_content: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || visual_trace_blocking(language, source_path, source_content))
+pub async fn visual_trace(app: tauri::AppHandle, language: String, source_path: String, source_content: String) -> Result<String, String> {
+    let watchers = watcher_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || visual_trace_blocking(watchers, language, source_path, source_content))
         .await
         .map_err(|e| format!("Visual worker failed: {e}"))?
 }
 
-fn visual_trace_blocking(language: String, source_path: String, source_content: String) -> Result<String, String> {
+fn visual_trace_blocking(watchers: std::path::PathBuf, language: String, source_path: String, source_content: String) -> Result<String, String> {
     let source_abs = fs::canonicalize(&source_path).map_err(|e| format!("Resolve source path: {e}"))?;
     let source = source_abs.as_path();
     let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -91,14 +110,13 @@ fn visual_trace_blocking(language: String, source_path: String, source_content: 
     let result = (|| -> Result<String, String> {
         let output_file = run_dir.join("out.json");
         let output_abs = output_file.to_string_lossy().to_string();
-        let watchers = watcher_dir();
 
         match language.as_str() {
             "python" if ext == "py" => {
                 let staged_source = run_dir.join(source.file_name().ok_or("Source filename missing")?);
                 fs::copy(source, &staged_source).map_err(|e| format!("Copy Python source: {e}"))?;
                 let watcher = watchers.join("python/watcher.py").to_string_lossy().to_string();
-                run_cmd("python3", &[&watcher, staged_source.to_str().ok_or("Invalid staged Python path")?, &output_abs], &run_dir)?;
+                run_cmd(python_program(), &[&watcher, staged_source.to_str().ok_or("Invalid staged Python path")?, &output_abs], &run_dir)?;
                 fs::read_to_string(output_file).map_err(|e| e.to_string())
             }
             "java" if ext == "java" => {
@@ -151,10 +169,10 @@ fn visual_trace_blocking(language: String, source_path: String, source_content: 
                 fs::copy(preprocessed, &staged_ii).map_err(|e| format!("Copy preprocessed C++: {e}"))?;
                 let injected = run_dir.join("injected.ii");
                 let inject = watchers.join("cpp/inject.py").to_string_lossy().to_string();
-                run_cmd("python3", &[&inject, staged_ii.to_str().ok_or("Invalid staged .ii path")?, "-o", injected.to_str().ok_or("Invalid injected path")?], &run_dir)?;
+                run_cmd(python_program(), &[&inject, staged_ii.to_str().ok_or("Invalid staged .ii path")?, "-o", injected.to_str().ok_or("Invalid injected path")?], &run_dir)?;
                 let program = run_dir.join("program");
                 run_cmd("g++", &["-std=c++20", "-g", "-O0", "-fno-omit-frame-pointer", "-rdynamic", "-x", "c++-cpp-output", injected.to_str().ok_or("Invalid injected source path")?, "-o", program.to_str().ok_or("Invalid binary path")?], &run_dir)?;
-                let tracer = cpp_tracer_binary(&run_dir)?;
+                let tracer = cpp_tracer_binary(&watchers)?;
                 run_cmd(tracer.to_str().ok_or("Invalid tracer binary path")?, &[program.to_str().ok_or("Invalid program path")?, &output_abs], &run_dir)?;
                 fs::read_to_string(output_file).map_err(|e| e.to_string())
             }
