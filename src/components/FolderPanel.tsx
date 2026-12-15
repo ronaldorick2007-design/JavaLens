@@ -6,7 +6,7 @@ function FileTree({ entries, onFileClick, level = 0 }: { entries: FileEntry[]; o
     return <>
         {entries.map((entry) => <div key={entry.path}>
             <div className="flex cursor-pointer select-none items-center gap-1.5 truncate py-1 pr-2 text-sm hover:bg-neutral-100" style={{ paddingLeft: `${level * 16 + 8}px` }} onClick={() => {
-                if (entry.is_dir) setExpanded(old => { const next = new Set(old); next.has(entry.path) ? next.delete(entry.path) : next.add(entry.path); return next; });
+                if (entry.is_dir) setExpanded(old => { const next = new Set(old); if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path); return next; });
                 else onFileClick(entry.path);
             }}>
                 <span className="shrink-0">{entry.is_dir ? (expanded.has(entry.path) ? "📂" : "📁") : "📄"}</span>
