@@ -198,7 +198,7 @@ export default function App() {
                     <div className={`flex h-full min-w-0 min-h-0 flex-col ${visuals[currentTab.id]?.open ? "w-1/2 border-r border-neutral-300" : "w-full"}`}>
                         <Editor content={currentTab.content} path={currentTab.path} line={showLines ? lines[currentTab.id]?.cur : null} prevLine={showLines ? lines[currentTab.id]?.prev : null} onChange={value => handleContentChange(currentTab.id, value)} />
                     </div>
-                    {visuals[currentTab.id]?.open && <section className="flex min-w-0 min-h-0 w-1/2 flex-col overflow-auto bg-neutral-50">
+                    {visuals[currentTab.id]?.open && <section className="flex min-w-0 min-h-0 w-1/2 flex-col overflow-hidden bg-neutral-50">
                         {visuals[currentTab.id]?.loading ? <div className="flex h-full items-center justify-center gap-3 text-sm"><span className="h-6 w-6 animate-spin rounded-full border-[3px] border-red-500 border-t-transparent" />Running visual…</div> : (visuals[currentTab.id]?.json.startsWith("Visual failed:") ? <pre className="p-3 text-xs whitespace-pre-wrap text-red-600">{visuals[currentTab.id]?.json}</pre> : <JavaVisual snapshots={visuals[currentTab.id]?.json ?? "[]"} setLine={setLine} />)}
                     </section>}
                 </div> : <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-neutral-400">Open a file to view its contents</div>}
