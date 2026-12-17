@@ -5,8 +5,8 @@
 **A lightweight desktop code editor that lets you *see* your program run.**
 Step through Java, Python and C++ code and watch variables, scopes and heap objects change line by line.
 
-[![Build](https://github.com/YOUR_USERNAME/JavaLens/actions/workflows/build.yaml/badge.svg)](https://github.com/YOUR_USERNAME/JavaLens/actions/workflows/build.yaml)
-[![Latest release](https://img.shields.io/github/v/release/YOUR_USERNAME/JavaLens?include_prereleases)](https://github.com/YOUR_USERNAME/JavaLens/releases)
+[![Build](https://github.com/ronaldorick2007-design/JavaLens/actions/workflows/build.yaml/badge.svg)](https://github.com/ronaldorick2007-design/JavaLens/actions/workflows/build.yaml)
+[![Latest release](https://img.shields.io/github/v/release/ronaldorick2007-design/JavaLens?include_prereleases)](https://github.com/ronaldorick2007-design/JavaLens/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Download](#-download--install) · [Features](#-features) · [Develop](#-install-for-development) · [Contribute](#-contributing)
